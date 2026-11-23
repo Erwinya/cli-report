@@ -19,7 +19,7 @@ def test_load_rows_reads_results_array(tmp_path: Path) -> None:
 
 def test_normalize_maps_aliases() -> None:
     row = cli_report.normalize({"result": "OK", "name": "thickness", "actual": "10"})
-    assert row["status"] == "ok"
+    assert row["status"] == "pass"
     assert row["check"] == "thickness"
     assert row["value"] == "10"
 
@@ -64,6 +64,38 @@ def test_load_rows_rejects_missing_array_key(tmp_path: Path) -> None:
         cli_report.load_rows(path)
 
 
+def test_load_rows_rejects_malformed_json(tmp_path: Path) -> None:
+    path = tmp_path / "bad.json"
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(SystemExit, match="invalid JSON"):
+        cli_report.load_rows(path)
+
+
+def test_load_rows_rejects_scalar_row(tmp_path: Path) -> None:
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps({"results": ["nope"]}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="must be an object"):
+        cli_report.load_rows(path)
+
+
+def test_normalize_rejects_unknown_status() -> None:
+    with pytest.raises(SystemExit, match="unknown status"):
+        cli_report.normalize({"status": "weird"})
+
+
+def test_filter_and_summarize_rows() -> None:
+    rows = [
+        cli_report.normalize({"status": "pass", "lot_id": "LOT-1", "check": "thickness"}),
+        cli_report.normalize({"status": "fail", "lot_id": "LOT-2", "check": "resistance"}),
+        cli_report.normalize({"status": "ok", "lot_id": "LOT-2", "check": "visual"}),
+    ]
+    filtered = cli_report.filter_rows(rows, statuses=["fail"], lot="lot-2")
+    assert len(filtered) == 1
+    assert filtered[0]["check"] == "resistance"
+    counts = cli_report.summarize_rows(rows)
+    assert counts == {"pass": 2, "fail": 1, "hold": 0, "skip": 0, "total": 3}
+
+
 def test_summary_includes_skip_count(capsys) -> None:
     rows = [
         cli_report.normalize({"status": "pass"}),
@@ -94,3 +126,45 @@ def test_main_title_override(tmp_path: Path, capsys) -> None:
     output = capsys.readouterr().out
     assert "CLI override" in output
     assert "File title" not in output
+
+
+def test_main_filters_and_summary_only(tmp_path: Path, capsys) -> None:
+    path = tmp_path / "rows.json"
+    path.write_text(
+        json.dumps(
+            {
+                "results": [
+                    {"status": "pass", "lot_id": "LOT-1", "check": "thickness"},
+                    {"status": "fail", "lot_id": "LOT-2", "check": "resistance"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    code = cli_report.main(
+        [
+            "-f",
+            str(path),
+            "--status",
+            "fail",
+            "--lot",
+            "LOT-2",
+            "--summary-only",
+            "--no-progress",
+            "--no-color",
+        ]
+    )
+    assert code == 1
+    output = capsys.readouterr().out
+    assert "LOT" not in output
+    assert "fail=1" in output
+
+
+def test_main_no_match_filter(tmp_path: Path) -> None:
+    path = tmp_path / "rows.json"
+    path.write_text(
+        json.dumps({"results": [{"status": "pass", "lot_id": "L1", "check": "x"}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit, match="no rows matched"):
+        cli_report.main(["-f", str(path), "--status", "fail", "--no-progress", "--no-color"])
