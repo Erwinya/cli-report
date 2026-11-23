@@ -21,12 +21,15 @@ YELLOW = "\033[33m"
 CYAN = "\033[36m"
 WHITE = "\033[37m"
 
+STATUS_ALIASES = {
+    "ok": "pass",
+    "ng": "fail",
+}
+KNOWN_STATUSES = {"pass", "fail", "hold", "skip"}
 
 STATUS_STYLE = {
     "pass": (GREEN, "PASS"),
-    "ok": (GREEN, "PASS"),
     "fail": (RED, "FAIL"),
-    "ng": (RED, "FAIL"),
     "hold": (YELLOW, "HOLD"),
     "skip": (DIM, "SKIP"),
 }
@@ -39,7 +42,14 @@ def colorize(enabled: bool, code: str, text: str) -> str:
 
 
 def load_rows(path: Path) -> tuple[str, list[dict[str, Any]]]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        text = path.read_text(encoding="utf-8")
+        data = json.loads(text)
+    except OSError as ex:
+        raise SystemExit(f"cannot read file: {ex}") from ex
+    except json.JSONDecodeError as ex:
+        raise SystemExit(f"invalid JSON: {ex.msg} (line {ex.lineno})") from ex
+
     title = ""
     rows: list[dict[str, Any]]
     if isinstance(data, list):
@@ -54,8 +64,13 @@ def load_rows(path: Path) -> tuple[str, list[dict[str, Any]]]:
             raise SystemExit("JSON object must contain rows/items/results/checks array")
     else:
         raise SystemExit("JSON root must be array or object")
+
     if not rows:
         raise SystemExit("no rows to render")
+
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise SystemExit(f"row {index} must be an object")
     return title, rows
 
 
@@ -68,6 +83,9 @@ def field(row: dict[str, Any], *keys: str, default: str = "") -> str:
 
 def normalize(row: dict[str, Any]) -> dict[str, str]:
     status = field(row, "status", "result", default="skip").strip().lower()
+    status = STATUS_ALIASES.get(status, status)
+    if status not in KNOWN_STATUSES:
+        raise SystemExit(f"unknown status: {status!r}")
     return {
         "lot_id": field(row, "lot_id", "lot", "id", default="-"),
         "check": field(row, "check", "name", "metric", default="-"),
@@ -76,6 +94,40 @@ def normalize(row: dict[str, Any]) -> dict[str, str]:
         "limit": field(row, "limit", "spec", default=""),
         "note": field(row, "note", "message", default=""),
     }
+
+
+def filter_rows(
+    rows: list[dict[str, str]],
+    *,
+    statuses: list[str] | None = None,
+    lot: str = "",
+    check: str = "",
+) -> list[dict[str, str]]:
+    wanted = {
+        STATUS_ALIASES.get(s.strip().lower(), s.strip().lower())
+        for s in (statuses or [])
+        if s.strip()
+    }
+    lot_q = lot.strip().lower()
+    check_q = check.strip().lower()
+    out: list[dict[str, str]] = []
+    for row in rows:
+        if wanted and row["status"] not in wanted:
+            continue
+        if lot_q and lot_q not in row["lot_id"].lower():
+            continue
+        if check_q and check_q not in row["check"].lower():
+            continue
+        out.append(row)
+    return out
+
+
+def summarize_rows(rows: list[dict[str, str]]) -> dict[str, int]:
+    counts = {"pass": 0, "fail": 0, "hold": 0, "skip": 0, "total": len(rows)}
+    for row in rows:
+        if row["status"] in counts:
+            counts[row["status"]] += 1
+    return counts
 
 
 def progress_bar(enabled: bool, ratio: float, width: int = 28) -> str:
@@ -101,8 +153,9 @@ def table(enabled: bool, rows: list[dict[str, str]]) -> None:
                 r["note"],
             )
         )
-    # width calc without ANSI for status column
-    plain_status = [STATUS_STYLE.get(r["status"], (WHITE, r["status"].upper() or "?"))[1] for r in rows]
+    plain_status = [
+        STATUS_STYLE.get(r["status"], (WHITE, r["status"].upper() or "?"))[1] for r in rows
+    ]
     widths = [
         max(len(headers[0]), *(len(c[0]) for c in cells)),
         max(len(headers[1]), *(len(c[1]) for c in cells)),
@@ -130,28 +183,17 @@ def table(enabled: bool, rows: list[dict[str, str]]) -> None:
 
 
 def summary(enabled: bool, rows: list[dict[str, str]]) -> None:
-    counts = {"pass": 0, "fail": 0, "hold": 0, "skip": 0, "other": 0}
-    for r in rows:
-        key = r["status"]
-        if key in ("ok",):
-            key = "pass"
-        if key in ("ng",):
-            key = "fail"
-        if key in counts:
-            counts[key] += 1
-        else:
-            counts["other"] += 1
-    total = len(rows)
-    passed = counts["pass"]
+    counts = summarize_rows(rows)
+    total = counts["total"]
     print()
-    print(progress_bar(enabled, passed / total if total else 0.0))
+    print(progress_bar(enabled, counts["pass"] / total if total else 0.0))
     bits = [
         colorize(enabled, GREEN, f"pass={counts['pass']}"),
         colorize(enabled, RED, f"fail={counts['fail']}"),
         colorize(enabled, YELLOW, f"hold={counts['hold']}"),
         colorize(enabled, DIM, f"skip={counts['skip']}"),
     ]
-    print("  ".join(bits) + (f"  other={counts['other']}" if counts["other"] else ""))
+    print("  ".join(bits))
 
 
 def animate_progress(enabled: bool, steps: int = 12) -> None:
@@ -169,14 +211,32 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--title", default="")
     p.add_argument("--no-color", action="store_true")
     p.add_argument("--no-progress", action="store_true", help="Skip intro progress animation")
+    p.add_argument(
+        "--status",
+        action="append",
+        default=[],
+        help="Filter by status (repeatable). Aliases: ok→pass, ng→fail",
+    )
+    p.add_argument("--lot", default="", help="Case-insensitive lot substring filter")
+    p.add_argument("--check", default="", help="Case-insensitive check substring filter")
+    p.add_argument("--summary-only", action="store_true", help="Print summary without the table")
     args = p.parse_args(argv)
 
     if not args.file.is_file():
         raise SystemExit(f"file not found: {args.file}")
 
+    for status in args.status:
+        canonical = STATUS_ALIASES.get(status.strip().lower(), status.strip().lower())
+        if canonical not in KNOWN_STATUSES:
+            raise SystemExit(f"unknown --status value: {status!r}")
+
     enabled = not args.no_color and sys.stdout.isatty()
     file_title, raw_rows = load_rows(args.file)
     rows = [normalize(r) for r in raw_rows]
+    rows = filter_rows(rows, statuses=args.status, lot=args.lot, check=args.check)
+    if not rows:
+        raise SystemExit("no rows matched the given filters")
+
     title = args.title or file_title or "Inspection report"
 
     if not args.no_progress:
@@ -185,15 +245,15 @@ def main(argv: list[str] | None = None) -> int:
     print(colorize(enabled, BOLD, title))
     print(colorize(enabled, DIM, f"source: {args.file}  rows: {len(rows)}"))
     print()
-    table(enabled, rows)
+    if not args.summary_only:
+        table(enabled, rows)
     summary(enabled, rows)
 
-    failed = sum(1 for r in rows if r["status"] in {"fail", "ng"})
-    held = sum(1 for r in rows if r["status"] == "hold")
-    if failed:
+    counts = summarize_rows(rows)
+    if counts["fail"]:
         print(colorize(enabled, RED + BOLD, "\nResult: FAIL"))
         return 1
-    if held:
+    if counts["hold"]:
         print(colorize(enabled, YELLOW + BOLD, "\nResult: HOLD"))
         return 2
     print(colorize(enabled, GREEN + BOLD, "\nResult: PASS"))
