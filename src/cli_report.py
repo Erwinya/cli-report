@@ -215,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
         "--status",
         action="append",
         default=[],
-        help="Filter by status (repeatable). Aliases: ok→pass, ng→fail",
+        help="Filter by status (repeatable). Aliases: ok->pass, ng->fail",
     )
     p.add_argument("--lot", default="", help="Case-insensitive lot substring filter")
     p.add_argument("--check", default="", help="Case-insensitive check substring filter")
