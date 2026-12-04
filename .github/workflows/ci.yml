@@ -9,6 +9,7 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.10", "3.12", "3.13"]
@@ -24,4 +25,4 @@ jobs:
       - name: Smoke
         run: |
           cli-report --help
-          cli-report -f samples/inspection.json --sort status --limit 3 --json-summary --no-progress --no-color
+          cli-report -f samples/inspection.json --status pass --sort lot --limit 3 --json-summary --no-progress --no-color
