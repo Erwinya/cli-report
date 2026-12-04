@@ -11,7 +11,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.10", "3.12"]
+        python-version: ["3.10", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,4 +22,6 @@ jobs:
       - name: Test
         run: pytest
       - name: Smoke
-        run: cli-report --help
+        run: |
+          cli-report --help
+          cli-report -f samples/inspection.json --sort status --limit 3 --json-summary --no-progress --no-color
