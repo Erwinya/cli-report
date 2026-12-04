@@ -149,12 +149,33 @@ def sort_rows(
     return sorted(rows, key=lambda row: row[field_name].lower(), reverse=reverse)
 
 
+def limit_rows(rows: list[dict[str, str]], limit: int | None) -> list[dict[str, str]]:
+    if limit is None:
+        return rows
+    if limit < 0:
+        raise SystemExit("limit must be non-negative")
+    return rows[:limit]
+
+
 def summarize_rows(rows: list[dict[str, str]]) -> dict[str, int]:
     counts = {"pass": 0, "fail": 0, "hold": 0, "skip": 0, "total": len(rows)}
     for row in rows:
         if row["status"] in counts:
             counts[row["status"]] += 1
     return counts
+
+
+def json_summary_payload(
+    title: str,
+    source: Path,
+    rows: list[dict[str, str]],
+) -> dict[str, Any]:
+    return {
+        "title": title,
+        "source": str(source),
+        "counts": summarize_rows(rows),
+        "rows": rows,
+    }
 
 
 def progress_bar(enabled: bool, ratio: float, width: int = 28) -> str:
@@ -253,7 +274,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Sort filtered rows by lot, check, or status severity",
     )
     p.add_argument("--desc", action="store_true", help="Reverse sort order")
+    p.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Keep only the first N rows after filtering and sorting",
+    )
     p.add_argument("--summary-only", action="store_true", help="Print summary without the table")
+    p.add_argument(
+        "--json-summary",
+        action="store_true",
+        help="Emit machine-readable JSON summary instead of the table view",
+    )
     args = p.parse_args(argv)
 
     if not args.file.is_file():
@@ -272,27 +304,37 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("no rows matched the given filters")
     if args.sort:
         rows = sort_rows(rows, args.sort, reverse=args.desc)
+    rows = limit_rows(rows, args.limit)
+    if not rows:
+        raise SystemExit("no rows left after applying --limit")
 
     title = args.title or file_title or "Inspection report"
 
-    if not args.no_progress:
-        animate_progress(enabled)
-
-    print(colorize(enabled, BOLD, title))
-    print(colorize(enabled, DIM, f"source: {args.file}  rows: {len(rows)}"))
-    print()
-    if not args.summary_only:
-        table(enabled, rows)
-    summary(enabled, rows)
-
     counts = summarize_rows(rows)
+    if args.json_summary:
+        print(json.dumps(json_summary_payload(title, args.file, rows), indent=2))
+    else:
+        if not args.no_progress:
+            animate_progress(enabled)
+
+        print(colorize(enabled, BOLD, title))
+        print(colorize(enabled, DIM, f"source: {args.file}  rows: {len(rows)}"))
+        print()
+        if not args.summary_only:
+            table(enabled, rows)
+        summary(enabled, rows)
+
+        if counts["fail"]:
+            print(colorize(enabled, RED + BOLD, "\nResult: FAIL"))
+        elif counts["hold"]:
+            print(colorize(enabled, YELLOW + BOLD, "\nResult: HOLD"))
+        else:
+            print(colorize(enabled, GREEN + BOLD, "\nResult: PASS"))
+
     if counts["fail"]:
-        print(colorize(enabled, RED + BOLD, "\nResult: FAIL"))
         return 1
     if counts["hold"]:
-        print(colorize(enabled, YELLOW + BOLD, "\nResult: HOLD"))
         return 2
-    print(colorize(enabled, GREEN + BOLD, "\nResult: PASS"))
     return 0
 
 
