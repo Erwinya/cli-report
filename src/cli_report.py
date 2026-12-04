@@ -122,6 +122,33 @@ def filter_rows(
     return out
 
 
+SORT_KEYS = {
+    "lot": "lot_id",
+    "check": "check",
+    "status": "status",
+}
+STATUS_SORT_RANK = {"fail": 0, "hold": 1, "pass": 2, "skip": 3}
+
+
+def sort_rows(
+    rows: list[dict[str, str]],
+    key: str = "lot",
+    *,
+    reverse: bool = False,
+) -> list[dict[str, str]]:
+    canonical = key.strip().lower()
+    if canonical not in SORT_KEYS:
+        raise SystemExit(f"unknown --sort value: {key!r} (lot, check, status)")
+    field_name = SORT_KEYS[canonical]
+    if field_name == "status":
+        return sorted(
+            rows,
+            key=lambda row: STATUS_SORT_RANK.get(row["status"], 99),
+            reverse=reverse,
+        )
+    return sorted(rows, key=lambda row: row[field_name].lower(), reverse=reverse)
+
+
 def summarize_rows(rows: list[dict[str, str]]) -> dict[str, int]:
     counts = {"pass": 0, "fail": 0, "hold": 0, "skip": 0, "total": len(rows)}
     for row in rows:
@@ -219,6 +246,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--lot", default="", help="Case-insensitive lot substring filter")
     p.add_argument("--check", default="", help="Case-insensitive check substring filter")
+    p.add_argument(
+        "--sort",
+        choices=sorted(SORT_KEYS),
+        default=None,
+        help="Sort filtered rows by lot, check, or status severity",
+    )
+    p.add_argument("--desc", action="store_true", help="Reverse sort order")
     p.add_argument("--summary-only", action="store_true", help="Print summary without the table")
     args = p.parse_args(argv)
 
@@ -236,6 +270,8 @@ def main(argv: list[str] | None = None) -> int:
     rows = filter_rows(rows, statuses=args.status, lot=args.lot, check=args.check)
     if not rows:
         raise SystemExit("no rows matched the given filters")
+    if args.sort:
+        rows = sort_rows(rows, args.sort, reverse=args.desc)
 
     title = args.title or file_title or "Inspection report"
 
