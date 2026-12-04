@@ -168,3 +168,70 @@ def test_main_no_match_filter(tmp_path: Path) -> None:
     )
     with pytest.raises(SystemExit, match="no rows matched"):
         cli_report.main(["-f", str(path), "--status", "fail", "--no-progress", "--no-color"])
+
+
+def test_sort_rows_by_status_severity() -> None:
+    rows = [
+        cli_report.normalize({"status": "pass", "lot_id": "A", "check": "z"}),
+        cli_report.normalize({"status": "fail", "lot_id": "B", "check": "y"}),
+        cli_report.normalize({"status": "hold", "lot_id": "C", "check": "x"}),
+    ]
+    ordered = cli_report.sort_rows(rows, "status")
+    assert [row["status"] for row in ordered] == ["fail", "hold", "pass"]
+    by_check = cli_report.sort_rows(rows, "check", reverse=True)
+    assert [row["check"] for row in by_check] == ["z", "y", "x"]
+    with pytest.raises(SystemExit, match="unknown --sort"):
+        cli_report.sort_rows(rows, "bogus")
+
+
+def test_limit_rows_rejects_negative() -> None:
+    rows = [cli_report.normalize({"status": "pass", "lot_id": "A"})]
+    assert len(cli_report.limit_rows(rows, 1)) == 1
+    assert cli_report.limit_rows(rows, None) is rows
+    with pytest.raises(SystemExit, match="non-negative"):
+        cli_report.limit_rows(rows, -1)
+
+
+def test_main_sort_limit_and_json_summary(tmp_path: Path, capsys) -> None:
+    path = tmp_path / "rows.json"
+    path.write_text(
+        json.dumps(
+            {
+                "title": "Shift A",
+                "results": [
+                    {"status": "pass", "lot_id": "LOT-2", "check": "visual"},
+                    {"status": "fail", "lot_id": "LOT-1", "check": "thickness"},
+                    {"status": "hold", "lot_id": "LOT-3", "check": "torque"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code = cli_report.main(
+        [
+            "-f",
+            str(path),
+            "--sort",
+            "status",
+            "--limit",
+            "2",
+            "--json-summary",
+            "--no-progress",
+            "--no-color",
+        ]
+    )
+    assert code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["title"] == "Shift A"
+    assert payload["counts"]["total"] == 2
+    assert [row["status"] for row in payload["rows"]] == ["fail", "hold"]
+
+
+def test_main_limit_zero_exits(tmp_path: Path) -> None:
+    path = tmp_path / "rows.json"
+    path.write_text(
+        json.dumps({"results": [{"status": "pass", "lot_id": "L1", "check": "x"}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit, match="no rows left after applying --limit"):
+        cli_report.main(["-f", str(path), "--limit", "0", "--no-progress", "--no-color"])
