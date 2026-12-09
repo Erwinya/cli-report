@@ -235,3 +235,117 @@ def test_main_limit_zero_exits(tmp_path: Path) -> None:
     )
     with pytest.raises(SystemExit, match="no rows left after applying --limit"):
         cli_report.main(["-f", str(path), "--limit", "0", "--no-progress", "--no-color"])
+
+
+def test_write_csv_and_main_csv_export(tmp_path: Path) -> None:
+    rows = [
+        cli_report.normalize(
+            {
+                "status": "fail",
+                "lot_id": "LOT-9",
+                "check": "torque",
+                "value": "1",
+                "limit": "0-2",
+                "note": "ncr",
+            }
+        )
+    ]
+    out = tmp_path / "rows.csv"
+    cli_report.write_csv(rows, out)
+    text = out.read_text(encoding="utf-8")
+    assert text.splitlines()[0] == "lot_id,check,status,value,limit,note"
+    assert "LOT-9,torque,fail,1,0-2,ncr" in text
+
+    src = tmp_path / "rows.json"
+    src.write_text(
+        json.dumps({"results": [{"status": "pass", "lot_id": "L1", "check": "x", "note": "ok"}]}),
+        encoding="utf-8",
+    )
+    dest = tmp_path / "export.csv"
+    assert cli_report.main(["-f", str(src), "--csv", str(dest), "--no-color"]) == 0
+    exported = dest.read_text(encoding="utf-8")
+    assert "L1,x,pass,,,ok" in exported
+
+
+def test_col_width_clips_table_cells(tmp_path: Path, capsys) -> None:
+    path = tmp_path / "rows.json"
+    path.write_text(
+        json.dumps(
+            {
+                "results": [
+                    {
+                        "status": "pass",
+                        "lot_id": "LOT-VERY-LONG-ID",
+                        "check": "thickness_measurement_um",
+                        "note": "well within the acceptance band today",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli_report.main(["-f", str(path), "--col-width", "8", "--no-color"]) == 0
+    output = capsys.readouterr().out
+    assert "LOT-V..." in output
+    assert "thick..." in output
+    assert "well ..." in output
+
+
+def test_progress_disabled_by_default(tmp_path: Path, capsys, monkeypatch) -> None:
+    path = tmp_path / "rows.json"
+    path.write_text(
+        json.dumps({"results": [{"status": "pass", "lot_id": "L1", "check": "x"}]}),
+        encoding="utf-8",
+    )
+    called = {"n": 0}
+
+    def fake_animate(enabled: bool, steps: int = 12) -> None:
+        called["n"] += 1
+
+    monkeypatch.setattr(cli_report, "animate_progress", fake_animate)
+    assert cli_report.main(["-f", str(path), "--no-color"]) == 0
+    assert called["n"] == 0
+    assert cli_report.main(["-f", str(path), "--progress", "--no-color"]) == 0
+    assert called["n"] == 1
+    assert "PASS" in capsys.readouterr().out
+
+
+def test_validation_harden_rejects_bad_inputs(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.json"
+    empty.write_text(" \n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="file is empty"):
+        cli_report.load_rows(empty)
+
+    blank_status = tmp_path / "blank.json"
+    blank_status.write_text(
+        json.dumps({"results": [{"status": "  ", "lot_id": "L1"}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit, match="status must not be blank"):
+        cli_report.main(["-f", str(blank_status), "--no-color"])
+
+    empty_obj = tmp_path / "empty-row.json"
+    empty_obj.write_text(json.dumps({"results": [{}]}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="must not be empty"):
+        cli_report.load_rows(empty_obj)
+
+    path = tmp_path / "ok.json"
+    path.write_text(
+        json.dumps({"results": [{"status": "pass", "lot_id": "L1", "check": "x"}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit, match="--desc requires --sort"):
+        cli_report.main(["-f", str(path), "--desc", "--no-color"])
+    with pytest.raises(SystemExit, match="empty --status"):
+        cli_report.main(["-f", str(path), "--status", "  ", "--no-color"])
+    with pytest.raises(SystemExit):
+        cli_report.main(["-f", str(path), "--col-width", "2", "--no-color"])
+
+    bom = tmp_path / "bom.json"
+    bom.write_text(
+        "\ufeff" + json.dumps({"results": [{"status": "pass", "lot_id": "L1", "check": "x"}]}),
+        encoding="utf-8",
+    )
+    title, rows = cli_report.load_rows(bom)
+    assert title == ""
+    assert len(rows) == 1
