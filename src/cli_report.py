@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 
 RESET = "\033[0m"
@@ -43,10 +44,13 @@ def colorize(enabled: bool, code: str, text: str) -> str:
 
 def load_rows(path: Path) -> tuple[str, list[dict[str, Any]]]:
     try:
-        text = path.read_text(encoding="utf-8")
-        data = json.loads(text)
+        text = path.read_text(encoding="utf-8-sig")
     except OSError as ex:
         raise SystemExit(f"cannot read file: {ex}") from ex
+    if not text.strip():
+        raise SystemExit("file is empty")
+    try:
+        data = json.loads(text)
     except json.JSONDecodeError as ex:
         raise SystemExit(f"invalid JSON: {ex.msg} (line {ex.lineno})") from ex
 
@@ -55,7 +59,10 @@ def load_rows(path: Path) -> tuple[str, list[dict[str, Any]]]:
     if isinstance(data, list):
         rows = data
     elif isinstance(data, dict):
-        title = str(data.get("title") or data.get("name") or "")
+        raw_title = data.get("title", data.get("name", ""))
+        if raw_title is not None and not isinstance(raw_title, (str, int, float)):
+            raise SystemExit("title/name must be a string or number")
+        title = str(raw_title or "")
         for key in ("rows", "items", "results", "checks"):
             if isinstance(data.get(key), list):
                 rows = data[key]
@@ -71,6 +78,8 @@ def load_rows(path: Path) -> tuple[str, list[dict[str, Any]]]:
     for index, row in enumerate(rows):
         if not isinstance(row, dict):
             raise SystemExit(f"row {index} must be an object")
+        if not row:
+            raise SystemExit(f"row {index} must not be empty")
     return title, rows
 
 
@@ -82,17 +91,21 @@ def field(row: dict[str, Any], *keys: str, default: str = "") -> str:
 
 
 def normalize(row: dict[str, Any]) -> dict[str, str]:
-    status = field(row, "status", "result", default="skip").strip().lower()
-    status = STATUS_ALIASES.get(status, status)
+    raw_status = field(row, "status", "result", default="skip").strip().lower()
+    if not raw_status:
+        raise SystemExit("status must not be blank")
+    status = STATUS_ALIASES.get(raw_status, raw_status)
     if status not in KNOWN_STATUSES:
         raise SystemExit(f"unknown status: {status!r}")
+    lot_id = field(row, "lot_id", "lot", "id", default="-").strip() or "-"
+    check = field(row, "check", "name", "metric", default="-").strip() or "-"
     return {
-        "lot_id": field(row, "lot_id", "lot", "id", default="-"),
-        "check": field(row, "check", "name", "metric", default="-"),
+        "lot_id": lot_id,
+        "check": check,
         "status": status,
-        "value": field(row, "value", "actual", default=""),
-        "limit": field(row, "limit", "spec", default=""),
-        "note": field(row, "note", "message", default=""),
+        "value": field(row, "value", "actual", default="").strip(),
+        "limit": field(row, "limit", "spec", default="").strip(),
+        "note": field(row, "note", "message", default="").strip(),
     }
 
 
@@ -157,6 +170,16 @@ def limit_rows(rows: list[dict[str, str]], limit: int | None) -> list[dict[str, 
     return rows[:limit]
 
 
+def positive_col_width(value: str) -> int:
+    try:
+        width = int(value)
+    except ValueError as ex:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from ex
+    if width < 4:
+        raise argparse.ArgumentTypeError("col-width must be at least 4")
+    return width
+
+
 def summarize_rows(rows: list[dict[str, str]]) -> dict[str, int]:
     counts = {"pass": 0, "fail": 0, "hold": 0, "skip": 0, "total": len(rows)}
     for row in rows:
@@ -178,6 +201,29 @@ def json_summary_payload(
     }
 
 
+CSV_COLUMNS = ("lot_id", "check", "status", "value", "limit", "note")
+
+
+def write_csv(rows: list[dict[str, str]], dest: Path | TextIO) -> None:
+    close = False
+    if isinstance(dest, Path):
+        try:
+            handle: TextIO = dest.open("w", encoding="utf-8", newline="")
+        except OSError as ex:
+            raise SystemExit(f"cannot write csv: {ex}") from ex
+        close = True
+    else:
+        handle = dest
+    try:
+        writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS, lineterminator="\n")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({key: row.get(key, "") for key in CSV_COLUMNS})
+    finally:
+        if close:
+            handle.close()
+
+
 def progress_bar(enabled: bool, ratio: float, width: int = 28) -> str:
     ratio = max(0.0, min(1.0, ratio))
     filled = int(round(width * ratio))
@@ -186,19 +232,32 @@ def progress_bar(enabled: bool, ratio: float, width: int = 28) -> str:
     return colorize(enabled, CYAN, label)
 
 
-def table(enabled: bool, rows: list[dict[str, str]]) -> None:
+def _clip(text: str, max_width: int | None) -> str:
+    if max_width is None or len(text) <= max_width:
+        return text
+    if max_width <= 3:
+        return text[:max_width]
+    return text[: max_width - 3] + "..."
+
+
+def table(
+    enabled: bool,
+    rows: list[dict[str, str]],
+    *,
+    max_col_width: int | None = None,
+) -> None:
     headers = ("LOT", "CHECK", "STATUS", "VALUE", "LIMIT", "NOTE")
     cells = []
     for r in rows:
         style, label = STATUS_STYLE.get(r["status"], (WHITE, r["status"].upper() or "?"))
         cells.append(
             (
-                r["lot_id"],
-                r["check"],
+                _clip(r["lot_id"], max_col_width),
+                _clip(r["check"], max_col_width),
                 colorize(enabled, style + BOLD, f"{label:4s}"),
-                r["value"],
-                r["limit"],
-                r["note"],
+                _clip(r["value"], max_col_width),
+                _clip(r["limit"], max_col_width),
+                _clip(r["note"], max_col_width),
             )
         )
     plain_status = [
@@ -212,9 +271,14 @@ def table(enabled: bool, rows: list[dict[str, str]]) -> None:
         max(len(headers[4]), *(len(c[4]) for c in cells)),
         max(len(headers[5]), *(len(c[5]) for c in cells)),
     ]
+    if max_col_width is not None:
+        widths = [min(w, max_col_width) for w in widths]
+        widths[2] = max(widths[2], 4)
     cols = shutil.get_terminal_size((100, 20)).columns
     fixed = sum(widths[:5]) + 2 * 5
     widths[5] = max(8, min(widths[5], max(8, cols - fixed - 2)))
+    if max_col_width is not None:
+        widths[5] = min(widths[5], max_col_width)
 
     print(
         colorize(enabled, DIM, "  ".join(f"{h:<{widths[i]}}" for i, h in enumerate(headers)))
@@ -258,7 +322,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--file", "-f", type=Path, required=True)
     p.add_argument("--title", default="")
     p.add_argument("--no-color", action="store_true")
-    p.add_argument("--no-progress", action="store_true", help="Skip intro progress animation")
+    p.add_argument(
+        "--progress",
+        action="store_true",
+        help="Show intro progress animation (off by default)",
+    )
+    p.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="Skip intro progress animation (default; kept for compatibility)",
+    )
     p.add_argument(
         "--status",
         action="append",
@@ -280,6 +353,19 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Keep only the first N rows after filtering and sorting",
     )
+    p.add_argument(
+        "--col-width",
+        type=positive_col_width,
+        default=None,
+        help="Cap each table column to at most N characters (minimum 4)",
+    )
+    p.add_argument(
+        "--csv",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Write filtered rows as CSV to PATH",
+    )
     p.add_argument("--summary-only", action="store_true", help="Print summary without the table")
     p.add_argument(
         "--json-summary",
@@ -290,9 +376,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.file.is_file():
         raise SystemExit(f"file not found: {args.file}")
+    if args.desc and not args.sort:
+        raise SystemExit("--desc requires --sort")
+    if args.limit is not None and args.limit < 0:
+        raise SystemExit("limit must be non-negative")
+    if args.csv is not None and args.csv.exists() and args.csv.is_dir():
+        raise SystemExit(f"csv path is a directory: {args.csv}")
 
     for status in args.status:
-        canonical = STATUS_ALIASES.get(status.strip().lower(), status.strip().lower())
+        stripped = status.strip()
+        if not stripped:
+            raise SystemExit("empty --status value")
+        canonical = STATUS_ALIASES.get(stripped.lower(), stripped.lower())
         if canonical not in KNOWN_STATUSES:
             raise SystemExit(f"unknown --status value: {status!r}")
 
@@ -310,18 +405,21 @@ def main(argv: list[str] | None = None) -> int:
 
     title = args.title or file_title or "Inspection report"
 
+    if args.csv is not None:
+        write_csv(rows, args.csv)
+
     counts = summarize_rows(rows)
     if args.json_summary:
         print(json.dumps(json_summary_payload(title, args.file, rows), indent=2))
     else:
-        if not args.no_progress:
+        if args.progress and not args.no_progress:
             animate_progress(enabled)
 
         print(colorize(enabled, BOLD, title))
         print(colorize(enabled, DIM, f"source: {args.file}  rows: {len(rows)}"))
         print()
         if not args.summary_only:
-            table(enabled, rows)
+            table(enabled, rows, max_col_width=args.col_width)
         summary(enabled, rows)
 
         if counts["fail"]:
