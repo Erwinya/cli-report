@@ -23,6 +23,10 @@ jobs:
       - name: Test
         run: pytest
       - name: Smoke
+        shell: bash
         run: |
           cli-report --help
-          cli-report -f samples/inspection.json --status pass --sort lot --limit 3 --json-summary --no-progress --no-color
+          cli-report -f samples/inspection.json --status pass --sort lot --limit 3 --json-summary --no-color
+          cli-report -f samples/inspection.json --status pass --col-width 10 --csv "$RUNNER_TEMP/smoke.csv" --no-color
+          test -s "$RUNNER_TEMP/smoke.csv"
+          head -n 1 "$RUNNER_TEMP/smoke.csv" | grep -q '^lot_id,check,status,value,limit,note$'
